@@ -1,5 +1,9 @@
 import { DEFAULT_SETTINGS, normalizeSettings, stripSecrets } from './defaults.js';
-import { nativeSend } from './native.js';
+// Only the background page may call runtime.sendNativeMessage in a Safari Web
+// Extension. The options page calls saveSettings/getAllSecrets/setSecret, so
+// those go through requestNative (background relay); syncFromCloud runs in the
+// background itself and can talk to the native handler directly.
+import { nativeSend, requestNative } from './native.js';
 
 const KEY = 'settings';
 
@@ -103,7 +107,7 @@ export async function saveSettings(settings) {
     console.warn('Open Translate: 设置保存失败，本次更改不会持久化。', error);
   }
   try {
-    await nativeSend({ type: 'settings', action: 'set', settings: stripSecrets(normalized) });
+    await requestNative({ type: 'settings', action: 'set', settings: stripSecrets(normalized) });
   } catch (error) {
     // iCloud may be unavailable (not signed in / entitlement missing) — local
     // storage above still worked, so the extension keeps functioning.
@@ -152,7 +156,7 @@ export async function syncFromCloud() {
 /** Read all stored secrets (engine -> key) from the system Keychain. */
 export async function getAllSecrets() {
   try {
-    const reply = await nativeSend({ type: 'secret', action: 'get' });
+    const reply = await requestNative({ type: 'secret', action: 'get' });
     return reply?.secrets || {};
   } catch (error) {
     console.warn('Open Translate: 读取密钥失败。', error);
@@ -171,7 +175,7 @@ export async function getSecret(engine) {
  */
 export async function setSecret(engine, value) {
   const trimmed = String(value || '').trim();
-  await nativeSend({
+  await requestNative({
     type: 'secret',
     action: trimmed ? 'set' : 'delete',
     engine,

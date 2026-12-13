@@ -110,8 +110,11 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
     ? structuredClone(settings)
     : JSON.parse(JSON.stringify(settings));
   for (const [engineId, field] of Object.entries(SECRET_FIELDS)) {
-    if (secretCache[engineId]) {
-      settings.engines[engineId] ??= {};
+    if (!secretCache[engineId]) continue;
+    settings.engines[engineId] ??= {};
+    // Never overwrite a key supplied by the live settings form (e.g.「测试连接」):
+    // secretCache may still hold the previous value right after a key change.
+    if (!String(settings.engines[engineId][field] || '').trim()) {
       settings.engines[engineId][field] = secretCache[engineId];
     }
   }
@@ -120,7 +123,9 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
   const from = source || settings.sourceLanguage || 'auto';
   const config = { ...(settings.engines[useEngine] || {}), settings };
   const secretField = SECRET_FIELDS[useEngine];
-  if (secretField && secretCache[useEngine]) config[secretField] = secretCache[useEngine];
+  if (secretField && !String(config[secretField] || '').trim() && secretCache[useEngine]) {
+    config[secretField] = secretCache[useEngine];
+  }
   const isAI = AI_ENGINES.includes(useEngine);
   const entries = isAI || settings.glossary?.machineTranslation ? resolveGlossary(settings, to) : [];
   if (isAI) {
@@ -176,14 +181,20 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
   return results.map(text => typeof text === 'string' ? stripStaleMarkers(text) : text);
 }
 
-async function handleTest({ engine }) {
+async function handleTest({ engine, config: draft = {} }) {
   const settings = await loadSettings();
+  const id = engine || settings.engine;
+  // Prefer the live form values over the Keychain cache: a key the user just
+  // changed may not have been written back / re-read into secretCache yet.
+  const snapshot = Object.keys(draft || {}).length
+    ? { ...settings, engines: { ...settings.engines, [id]: { ...(settings.engines[id] || {}), ...draft } } }
+    : settings;
   const [sample] = await handleTranslate({
-    engine: engine || settings.engine,
+    engine: id,
     texts: ['The quick brown fox jumps over the lazy dog.'],
     source: 'auto',
     target: settings.targetLanguage
-  }, settings, true);
+  }, snapshot, true);
   return sample;
 }
 
@@ -254,9 +265,11 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
   if (message?.type === 'native') {
     const inner = message.message || {};
     nativeSend(inner)
-      .then(reply => {
+      .then(async reply => {
+        // Await the cache refresh before replying, otherwise「测试连接」can run
+        // with the OLD key and fail with 401 immediately after the user saves it.
         if (inner.type === 'secret' && (inner.action === 'set' || inner.action === 'delete')) {
-          refreshSecrets().catch(() => {});
+          await refreshSecrets().catch(() => {});
         }
         respond(reply || {});
       })

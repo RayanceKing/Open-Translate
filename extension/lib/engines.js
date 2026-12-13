@@ -148,7 +148,9 @@ function describeError(status, data, raw, url = '') {
     data?.error_description ||
     (typeof data === 'string' ? data.slice(0, 120) : '') ||
     text.slice(0, 120);
-  if (status === 401 || status === 403) return `密钥无效或权限不足（HTTP ${status}）${detail ? '：' + detail : ''}`;
+  if (status === 401 || status === 403) {
+    return `密钥无效或权限不足（HTTP ${status}）${detail ? '：' + detail : ''}。请依次检查：① API Key 是否已填写且有效（留空时不发送 Authorization）；② 接口地址填到 /v1 即可，不要填完整的 /chat/completions；③ 该网关是否要求额外鉴权头（本项目只发送 Authorization: Bearer）；④ 部分服务会拒绝浏览器扩展来源，可改用本地桥接代理或自建服务。`;
+  }
   if (status === 429) return '请求过于频繁或额度用尽（HTTP 429），请稍后重试或更换引擎';
   return `服务返回错误（HTTP ${status}）${detail ? '：' + detail : ''}`;
 }
@@ -195,6 +197,28 @@ export async function installIndexTranslateHeaderRule() {
 }
 
 const trimSlash = value => String(value || '').replace(/\/+$/, '');
+
+// Users frequently paste the *full* chat-completions endpoint into 「接口地址」.
+// Both /chat/completions and /models are resolved from this base, so strip the
+// suffix (and any trailing slash) before appending either path.
+function openAiBase(config) {
+  const raw = trimSlash(config.baseUrl).replace(/\/chat\/completions\/?$/i, '');
+  return trimSlash(raw) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+}
+
+// Sending `Authorization: Bearer ` with an EMPTY token is a classic 401 on
+// third-party OpenAI-compatible gateways: they parse the header, see a blank
+// credential and reject it, whereas omitting the header entirely lets a keyless
+// local/third-party endpoint through. Only send a header when there is a real
+// token. `anonymousToken` keeps B站's public API working (it accepts any value).
+function openAiHeaders(config) {
+  const apiKey = String(config.apiKey || '').trim();
+  const token = apiKey || String(config.anonymousToken || '').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function targetLabel(code) {
@@ -647,12 +671,12 @@ async function runAi(ask, { texts, source, target, config }) {
 async function openAiChat({ texts, source, target, config }) {
   const apiKey = String(config.apiKey || '').trim();
   if (!apiKey && !config.allowAnonymous) throw new Error('尚未填写 API Key');
-  const base = trimSlash(config.baseUrl) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+  const base = openAiBase(config);
   if (!base) throw new Error('尚未填写接口地址');
   return runAi(async prompt => {
     const data = await http(`${base}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      headers: openAiHeaders(config),
       body: JSON.stringify({
         model: config.model || 'gpt-4o-mini',
         temperature: Number(config.temperature ?? 0.2),
@@ -684,7 +708,7 @@ const custom = {
 const indextranslate = {
   id: 'indextranslate',
   translate({ texts, source, target, config }) {
-    const merged = { ...config, allowAnonymous: true };
+    const merged = { ...config, allowAnonymous: true, anonymousToken: 'index' };
     if (!trimSlash(merged.baseUrl)) merged.baseUrl = 'https://index-translate.bilibili.com/v1';
     if (!merged.model) merged.model = 'Index-Translate-35B-A3B';
     return openAiChat({ texts, source, target, config: merged });
@@ -783,11 +807,11 @@ function visionUserPrompt(target) {
 async function visionOpenAi({ image, prompt, config }) {
   const apiKey = String(config.apiKey || '').trim();
   if (!apiKey && !config.allowAnonymous) throw new Error('尚未填写 API Key');
-  const base = trimSlash(config.baseUrl) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+  const base = openAiBase(config);
   if (!base) throw new Error('尚未填写接口地址');
   const data = await http(`${base}/chat/completions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    headers: openAiHeaders(config),
     body: JSON.stringify({
       model: config.model || 'gpt-4o-mini',
       temperature: Number(config.temperature ?? 0.2),
@@ -905,7 +929,7 @@ export async function visionOcrTranslate({ engine, image, source = 'auto', targe
   if (engine === 'indextranslate') {
     // Same keyless OpenAI-compatible endpoint as text translation, but the
     // vision caller needs its own defaults (its fallback model is gpt-4o-mini).
-    merged = { ...config, allowAnonymous: true };
+    merged = { ...config, allowAnonymous: true, anonymousToken: 'index' };
     if (!trimSlash(merged.baseUrl)) merged.baseUrl = 'https://index-translate.bilibili.com/v1';
     if (!merged.model) merged.model = 'Index-Translate-35B-A3B';
   }
@@ -951,7 +975,7 @@ export async function detectModels({ engine, config = {} }) {
       'anthropic-dangerous-direct-browser-access': 'true'
     };
   } else {
-    const base = trimSlash(config.baseUrl) || MODEL_BASE[engine];
+    const base = openAiBase({ ...config, allowAnonymous: true }) || MODEL_BASE[engine];
     if (!base) throw new Error('请先填写接口地址');
     url = `${base}/models`;
     // The free public Index-Translate API is keyless but still expects *some*

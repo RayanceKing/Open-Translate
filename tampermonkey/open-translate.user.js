@@ -334,8 +334,8 @@ function protectGlossary(texts, entries) {
     ],
     custom: [
       { key: 'name', label: '服务名称', type: 'text', placeholder: '我的翻译服务' },
-      { key: 'baseUrl', label: '接口地址', type: 'text', placeholder: 'https://example.com/v1' },
-      { key: 'apiKey', label: 'API Key', type: 'password', placeholder: '可留空' },
+      { key: 'baseUrl', label: '接口地址', type: 'text', placeholder: 'https://example.com/v1（不要填 /chat/completions）' },
+      { key: 'apiKey', label: 'API Key', type: 'password', placeholder: '可留空；留空时不发送 Authorization' },
       { key: 'model', label: '模型', type: 'text', placeholder: 'gpt-4o-mini' }
     ]
   };
@@ -627,6 +627,10 @@ function protectGlossary(texts, entries) {
               return;
             }
             const detail = parsed?.error?.message || parsed?.message || text.slice(0, 120);
+            if (response.status === 401 || response.status === 403) {
+              reject(new Error(`密钥无效或权限不足（HTTP ${response.status}）${detail ? '：' + detail : ''}。请依次检查：① API Key 是否已填写且有效（留空时不发送 Authorization）；② 接口地址填到 /v1 即可，不要填完整的 /chat/completions；③ 该网关是否要求额外鉴权头（脚本只发送 Authorization: Bearer）。`));
+              return;
+            }
             reject(new Error(`服务返回错误（HTTP ${response.status}）${detail ? '：' + detail : ''}`));
             return;
           }
@@ -641,6 +645,17 @@ function protectGlossary(texts, entries) {
   // ---------------------------------------------------------------- engines
 
   const trimSlash = value => String(value || '').replace(/\/+$/, '');
+  // 「接口地址」often arrives as the full chat-completions URL. Strip that
+  // suffix so both /chat/completions and /models resolve from the same base.
+  const openAiBase = value => trimSlash(trimSlash(value).replace(/\/chat\/completions\/?$/i, ''));
+  // An empty `Authorization: Bearer ` is rejected with 401 by most third-party
+  // gateways; omit the header entirely when no key was configured.
+  const openAiHeaders = cfg => {
+    const headers = { 'Content-Type': 'application/json' };
+    const token = String(cfg?.apiKey || '').trim();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  };
 
   // ------------------------------------------------------------ model discovery
   const MODEL_BASE = {
@@ -665,7 +680,7 @@ function protectGlossary(texts, entries) {
         'anthropic-dangerous-direct-browser-access': 'true'
       };
     } else {
-      const base = trimSlash(config.baseUrl) || MODEL_BASE[engine];
+      const base = openAiBase(config.baseUrl) || MODEL_BASE[engine];
       if (!base) throw new Error('请先填写接口地址');
       url = `${base}/models`;
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -1061,7 +1076,7 @@ function protectGlossary(texts, entries) {
 
     if (engine === 'indextranslate') {
       // B 站开源的 Index-Translate，兼容 OpenAI 接口但允许匿名：无 Key 也可免费使用。
-      const base = trimSlash(cfg.baseUrl) || 'https://index-translate.bilibili.com/v1';
+      const base = openAiBase(cfg.baseUrl) || 'https://index-translate.bilibili.com/v1';
       const model = cfg.model || 'Index-Translate-35B-A3B';
       const token = cfg.apiKey || 'index';
       return runAi(async prompt => {
@@ -1086,13 +1101,13 @@ function protectGlossary(texts, entries) {
 
     if (engine === 'openai' || engine === 'deepseek' || engine === 'custom') {
       if (engine !== 'custom' && !cfg.apiKey) throw new Error('尚未填写 API Key');
-      const base = trimSlash(cfg.baseUrl) || (engine === 'custom' ? '' : (engine === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1'));
+      const base = openAiBase(cfg.baseUrl) || (engine === 'custom' ? '' : (engine === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1'));
       if (!base) throw new Error('尚未填写自定义接口地址');
       return runAi(async prompt => {
         const data = await http({
           url: `${base}/chat/completions`,
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+          headers: openAiHeaders(cfg),
           data: JSON.stringify({
             model: cfg.model || 'gpt-4o-mini',
             temperature: Number(config.ai.temperature ?? 0.2),
@@ -3120,6 +3135,7 @@ function protectGlossary(texts, entries) {
             </div>
             ${AI_ENGINES.includes(engine) ? '<div class="model-picker" data-model-picker hidden></div>' : ''}
             ${engine === 'indextranslate' ? '<p class="hint">公共接口免费、无需密钥。若出现 HTTP 412（B 站风控拦截扩展来源请求），把接口地址改为官方本地桥接 http://127.0.0.1:8080/v1（运行 python inference/llm/call_api.py --serve），或自建 vLLM http://127.0.0.1:8000/v1。</p>' : ''}
+            ${engine === 'custom' ? '<p class="hint">接口地址填到 /v1 即可（填完整的 /chat/completions 会自动裁剪）。需要鉴权时填 API Key；留空则不发送 Authorization，避免网关把空的 Bearer 判为 401。脚本只发送 Authorization: Bearer。</p>' : ''}
             <p class="hint">密钥只保存在本机（GM 存储），不会上传到任何第三方服务器；请求直接从浏览器发往对应的翻译服务。</p>
           </div>
 

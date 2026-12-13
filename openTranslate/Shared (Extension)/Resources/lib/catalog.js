@@ -122,7 +122,7 @@ const ENGINE_CATALOG_DATA = [
     id: 'custom',
     name: '自定义接口',
     tag: '自定义',
-    note: '兼容 OpenAI Chat Completions 格式的第三方或本地翻译接口。',
+    note: '兼容 OpenAI Chat Completions 格式的第三方或本地翻译接口。接口地址填到 /v1 即可（填完整的 /chat/completions 会自动裁剪）；需要鉴权时填 API Key，留空则不发送 Authorization 头——空的 Bearer 会被多数网关判为 HTTP 401。本项目只发送 Authorization: Bearer，若网关要求 api-key 等自定义头，请用本地桥接代理转发。',
     fields: [
       { key: 'name', label: '服务名称', type: 'text', placeholder: '我的翻译服务' },
       { key: 'baseUrl', label: '接口地址', type: 'text', placeholder: 'https://example.com/v1' },
