@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Open Translate · Bilingual Web Reader
 // @namespace    https://github.com/open-translate
-// @version      1.1.0
+// @version      1.1.1
 // @description  In-place bilingual translation with switchable engines, AI providers and style presets. Option+T to toggle.
 // @author       Open Translate contributors
 // @license      AGPLv3
@@ -3069,7 +3069,7 @@ function protectGlossary(texts, entries) {
       <div class="dialog" role="dialog" aria-modal="true">
         <div class="head">
           <h2>Open Translate 设置</h2>
-          <span class="ver">v1.1.0</span>
+          <span class="ver">v1.1.1</span>
           <button class="close" type="button" aria-label="关闭">✕</button>
         </div>
         <div class="tabs">
