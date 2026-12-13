@@ -4,13 +4,49 @@ import {
   visionOcrTranslate,
   VISION_ENGINES,
   detectModels,
-  installIndexTranslateHeaderRule
+  installIndexTranslateHeaderRule,
+  setNativeHttpTransport
 } from './lib/engines.js';
 import { maskAll } from './lib/privacy.js';
 import { AI_ENGINES, SECRET_FIELDS } from './lib/defaults.js';
-import { nativeSend } from './lib/native.js';
+import { nativeSend, sendViaNativeApp as nativeHttpRequest } from './lib/native.js';
 import { cacheKey, readCache, writeCache, clearCache, cacheStats } from './lib/cache.js';
 import { resolveGlossary, glossarySalt, protectGlossary } from './lib/glossary.js';
+
+// -------------------------------------------------------------------------
+// Native HTTP relay (Safari only)
+//
+// iOS/iPadOS cannot push a message from the native app into a Safari extension,
+// so every exchange is strict request/reply: the background page calls
+// runtime.sendNativeMessage first, and SafariWebExtensionHandler answers via an
+// NSExtensionItem. Only the background page may call sendNativeMessage, so the
+// provider layer receives this function through dependency injection.
+// -------------------------------------------------------------------------
+const NATIVE_FORWARD_HOST = 'index-translate.bilibili.com';
+
+async function sendViaNativeApp(payload) {
+  // Second line of defence: engines.js already scopes the relay to the Index
+  // host, but the native relay must never become a general-purpose open proxy.
+  let host = '';
+  try { host = new URL(payload?.url || '').hostname.toLowerCase(); } catch {}
+  if (host !== NATIVE_FORWARD_HOST) {
+    throw new Error(`原生转发仅允许 ${NATIVE_FORWARD_HOST}`);
+  }
+  const started = Date.now();
+  try {
+    const reply = await nativeHttpRequest(payload);
+    console.debug?.(`Open Translate: native HTTP ${reply.status} in ${Date.now() - started} ms`);
+    return reply;
+  } catch (error) {
+    if (error?.otNative) throw error;
+    const wrapped = new Error(`原生转发失败：${error?.message || '未知错误'}`);
+    wrapped.otNative = true;
+    wrapped.status = 0;
+    throw wrapped;
+  }
+}
+
+setNativeHttpTransport(sendViaNativeApp);
 
 // Safari-only extension. API keys (secrets) live in the system Keychain and are
 // reached through the native app extension (see SafariWebExtensionHandler). We
@@ -74,8 +110,11 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
     ? structuredClone(settings)
     : JSON.parse(JSON.stringify(settings));
   for (const [engineId, field] of Object.entries(SECRET_FIELDS)) {
-    if (secretCache[engineId]) {
-      settings.engines[engineId] ??= {};
+    if (!secretCache[engineId]) continue;
+    settings.engines[engineId] ??= {};
+    // Never overwrite a key supplied by the live settings form (e.g.「测试连接」):
+    // secretCache may still hold the previous value right after a key change.
+    if (!String(settings.engines[engineId][field] || '').trim()) {
       settings.engines[engineId][field] = secretCache[engineId];
     }
   }
@@ -84,7 +123,9 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
   const from = source || settings.sourceLanguage || 'auto';
   const config = { ...(settings.engines[useEngine] || {}), settings };
   const secretField = SECRET_FIELDS[useEngine];
-  if (secretField && secretCache[useEngine]) config[secretField] = secretCache[useEngine];
+  if (secretField && !String(config[secretField] || '').trim() && secretCache[useEngine]) {
+    config[secretField] = secretCache[useEngine];
+  }
   const isAI = AI_ENGINES.includes(useEngine);
   const entries = isAI || settings.glossary?.machineTranslation ? resolveGlossary(settings, to) : [];
   if (isAI) {
@@ -140,14 +181,20 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
   return results.map(text => typeof text === 'string' ? stripStaleMarkers(text) : text);
 }
 
-async function handleTest({ engine }) {
+async function handleTest({ engine, config: draft = {} }) {
   const settings = await loadSettings();
+  const id = engine || settings.engine;
+  // Prefer the live form values over the Keychain cache: a key the user just
+  // changed may not have been written back / re-read into secretCache yet.
+  const snapshot = Object.keys(draft || {}).length
+    ? { ...settings, engines: { ...settings.engines, [id]: { ...(settings.engines[id] || {}), ...draft } } }
+    : settings;
   const [sample] = await handleTranslate({
-    engine: engine || settings.engine,
+    engine: id,
     texts: ['The quick brown fox jumps over the lazy dog.'],
     source: 'auto',
     target: settings.targetLanguage
-  }, settings, true);
+  }, snapshot, true);
   return sample;
 }
 
@@ -218,12 +265,21 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
   if (message?.type === 'native') {
     const inner = message.message || {};
     nativeSend(inner)
-      .then(reply => {
+      .then(async reply => {
+        // Await the cache refresh before replying, otherwise「测试连接」can run
+        // with the OLD key and fail with 401 immediately after the user saves it.
         if (inner.type === 'secret' && (inner.action === 'set' || inner.action === 'delete')) {
-          refreshSecrets().catch(() => {});
+          await refreshSecrets().catch(() => {});
         }
         respond(reply || {});
       })
+      .catch(fail);
+    return true;
+  }
+  // Diagnostics: exercise the native relay without running a translation.
+  if (message?.type === 'native-http') {
+    sendViaNativeApp(message.payload || {})
+      .then(reply => respond({ ok: true, status: reply.status }))
       .catch(fail);
     return true;
   }

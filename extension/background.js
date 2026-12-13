@@ -113,14 +113,21 @@ async function handleTranslate({ texts = [], engine, source, target }, snapshot,
   return results.map(text => typeof text === 'string' ? stripStaleMarkers(text) : text);
 }
 
-async function handleTest({ engine }) {
+async function handleTest({ engine, config: draft = {} }) {
   const settings = await loadSettings();
+  const id = engine || settings.engine;
+  // The options page sends its live form values: a key typed seconds ago may
+  // not have been flushed to storage yet. Testing the saved copy would then
+  // report a bogus 401 even though the user has already entered a valid key.
+  const snapshot = Object.keys(draft || {}).length
+    ? { ...settings, engines: { ...settings.engines, [id]: { ...(settings.engines[id] || {}), ...draft } } }
+    : settings;
   const [sample] = await handleTranslate({
-    engine: engine || settings.engine,
+    engine: id,
     texts: ['The quick brown fox jumps over the lazy dog.'],
     source: 'auto',
     target: settings.targetLanguage
-  }, settings, true);
+  }, snapshot, true);
   return sample;
 }
 

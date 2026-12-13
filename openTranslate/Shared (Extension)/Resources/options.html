@@ -38,7 +38,7 @@
       <div>
         <div class="title-line">
           <h1>设置</h1>
-          <span class="pill" id="version-label">v1.0.0</span>
+          <span class="pill" id="version-label">v1.1.0</span>
         </div>
         <p class="subtitle">所有配置只保存在本机浏览器中，不会上传到任何服务器。</p>
       </div>
@@ -491,7 +491,9 @@
     <section class="section" id="services">
       <div class="section-head">
         <h2>翻译服务</h2>
-        <p>每个引擎独立保存密钥。点击「使用」即可切换为当前引擎，点击「测试连接」可用一句英文验证连通性；AI 引擎还可点「检测模型」读取接口实际提供的模型列表，点击标签即可填入「模型」。</p>
+        <p>每个引擎独立保存密钥。点击「使用」即可切换为当前引擎，点击「测试连接」可用一句英文验证连通性（直接使用当前输入框内容，无需先保存）；AI 引擎还可点「检测模型」读取接口实际提供的模型列表，点击标签即可填入「模型」。</p>
+        <p>自定义 / 第三方接口报 401：确认 API Key 已填写且有效、接口地址填到 <code>/v1</code>（不要填完整的 <code>/chat/completions</code>）、网关是否要求额外鉴权头。留空密钥时不会发送 Authorization，避免网关把空的 Bearer 判为无效凭证。</p>
+        <p>Safari 原生版会自动把 Index 翻译的请求交给 App 的网络层（URLSession）转发，请求不带浏览器扩展的 Origin，可避开 B 站风控的 HTTP 412；MV3 扩展版如仍被拦截，请把接口地址改为官方本地桥接或自建 vLLM 地址。</p>
       </div>
       <div id="services-list"></div>
     </section>

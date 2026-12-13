@@ -8,6 +8,40 @@ import { formatGlossary } from './glossary.js';
 
 const TIMEOUT = 25000;
 
+// Safari can inject a native HTTP transport (see background.js). When present,
+// requests to B站's public Index-Translate API are issued by the app extension's
+// URLSession instead of the browser, so no `Origin: safari-web-extension://…`
+// header ever reaches the WAF. Other clients never register a transport and
+// keep using fetch + the narrowly scoped DNR rule below.
+let nativeHttpTransport = null;
+const NATIVE_FORWARD_HOSTS = [/^index-translate\.bilibili\.com$/i];
+const MAX_NATIVE_BODY = 2 * 1024 * 1024;
+
+/** Register (or clear) the native relay. Safari background script only. */
+export function setNativeHttpTransport(fn) {
+  nativeHttpTransport = typeof fn === 'function' ? fn : null;
+}
+
+function shouldForwardViaNative(url, options) {
+  if (!nativeHttpTransport) return false;
+  let host = '';
+  try { host = new URL(url).hostname; } catch { return false; }
+  if (!NATIVE_FORWARD_HOSTS.some(pattern => pattern.test(host))) return false;
+  // plist-based native messages are not designed for multi-megabyte payloads.
+  const body = options.body;
+  return typeof body !== 'string' || body.length <= MAX_NATIVE_BODY;
+}
+
+function parseNativeReply(reply) {
+  // Swift returns both the raw JSON text and a plist-safe dictionary. Prefer the
+  // raw text: plist cannot represent NSNull, so the dictionary folds nulls to
+  // empty strings and would silently lose information.
+  if (reply?.raw) {
+    try { return JSON.parse(reply.raw); } catch { /* fall through */ }
+  }
+  return reply?.data ?? reply?.raw ?? null;
+}
+
 // FluentRead-style batching: bound every request by BOTH segment count and
 // character count. Exceeding either limit starts another sub-batch; an
 // oversized single segment stays intact (never truncated). Small sub-batches
@@ -52,6 +86,28 @@ async function mapConcurrent(items, limit, worker) {
 }
 
 async function http(url, options = {}, timeout = TIMEOUT) {
+  if (shouldForwardViaNative(url, options)) {
+    try {
+      const reply = await nativeHttpTransport({
+        url,
+        method: options.method || 'GET',
+        headers: options.headers || {},
+        body: typeof options.body === 'string' ? options.body : null,
+        timeout: 10
+      });
+      return parseNativeReply(reply);
+    } catch (error) {
+      if (error?.otNative) {
+        const status = error.status || 0;
+        // Deliberately no fetch fallback: a browser fetch to this host is
+        // exactly the request the WAF rejects with 412.
+        throw new Error(status
+          ? describeError(status, error.data, error.rawBody || '', url)
+          : `原生转发失败：${error.message}`);
+      }
+      throw error;
+    }
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
@@ -79,7 +135,7 @@ async function http(url, options = {}, timeout = TIMEOUT) {
 // (chrome-extension://, safari-web-extension://, moz-extension://). The public
 // API is keyless and works from a normal origin; upstream recommends a local
 // bridge proxy for extensions. Give an actionable hint instead of dumping HTML.
-export const INDEX_TRANSLATE_412 = 'B 站安全风控拒绝了浏览器扩展发起的请求（HTTP 412）：公共接口不接受扩展来源的 Origin。请把「接口地址」改为官方本地桥接代理 http://127.0.0.1:8080/v1（运行 python inference/llm/call_api.py --serve），或改为自建 vLLM 地址；油猴脚本不受此限制。';
+export const INDEX_TRANSLATE_412 = 'B 站安全风控拒绝了本次请求（HTTP 412）。Safari 原生版已自动改由 App 的网络层转发（请求不带浏览器扩展的 Origin）；若仍被拦截，可能是公共接口临时限流，请把「接口地址」改为官方本地桥接代理 http://127.0.0.1:8080/v1（运行 python inference/llm/call_api.py --serve），或改为自建 vLLM 地址；油猴脚本不受此限制。';
 
 function describeError(status, data, raw, url = '') {
   const text = String(raw || '');
@@ -92,7 +148,9 @@ function describeError(status, data, raw, url = '') {
     data?.error_description ||
     (typeof data === 'string' ? data.slice(0, 120) : '') ||
     text.slice(0, 120);
-  if (status === 401 || status === 403) return `密钥无效或权限不足（HTTP ${status}）${detail ? '：' + detail : ''}`;
+  if (status === 401 || status === 403) {
+    return `密钥无效或权限不足（HTTP ${status}）${detail ? '：' + detail : ''}。请依次检查：① API Key 是否已填写且有效（留空时不发送 Authorization）；② 接口地址填到 /v1 即可，不要填完整的 /chat/completions；③ 该网关是否要求额外鉴权头（本项目只发送 Authorization: Bearer）；④ 部分服务会拒绝浏览器扩展来源，可改用本地桥接代理或自建服务。`;
+  }
   if (status === 429) return '请求过于频繁或额度用尽（HTTP 429），请稍后重试或更换引擎';
   return `服务返回错误（HTTP ${status}）${detail ? '：' + detail : ''}`;
 }
@@ -101,9 +159,10 @@ function describeError(status, data, raw, url = '') {
 // safari-web-extension://) to requests started from the background page. B站's
 // WAF answers those with an HTML 412 risk-control page even though the public
 // API is free and keyless. A narrowly scoped dynamic DNR rule drops just that
-// header for this single host. Safari does not apply modifyHeaders to
-// extension-initiated requests, so the actionable 412 hint above remains the
-// fallback there (and on any browser where DNR is unavailable).
+// header for this single host (Chromium only). Safari does not apply
+// modifyHeaders to extension-initiated requests, so the Safari build registers
+// a native HTTP transport instead and relays these calls through URLSession
+// in the app extension (no browser Origin at all).
 const INDEX_DNR_RULE_ID = 1;
 export async function installIndexTranslateHeaderRule() {
   const dnr = typeof chrome !== 'undefined' ? chrome.declarativeNetRequest : null;
@@ -138,6 +197,28 @@ export async function installIndexTranslateHeaderRule() {
 }
 
 const trimSlash = value => String(value || '').replace(/\/+$/, '');
+
+// Users frequently paste the *full* chat-completions endpoint into 「接口地址」.
+// Both /chat/completions and /models are resolved from this base, so strip the
+// suffix (and any trailing slash) before appending either path.
+function openAiBase(config) {
+  const raw = trimSlash(config.baseUrl).replace(/\/chat\/completions\/?$/i, '');
+  return trimSlash(raw) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+}
+
+// Sending `Authorization: Bearer ` with an EMPTY token is a classic 401 on
+// third-party OpenAI-compatible gateways: they parse the header, see a blank
+// credential and reject it, whereas omitting the header entirely lets a keyless
+// local/third-party endpoint through. Only send a header when there is a real
+// token. `anonymousToken` keeps B站's public API working (it accepts any value).
+function openAiHeaders(config) {
+  const apiKey = String(config.apiKey || '').trim();
+  const token = apiKey || String(config.anonymousToken || '').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function targetLabel(code) {
@@ -590,12 +671,12 @@ async function runAi(ask, { texts, source, target, config }) {
 async function openAiChat({ texts, source, target, config }) {
   const apiKey = String(config.apiKey || '').trim();
   if (!apiKey && !config.allowAnonymous) throw new Error('尚未填写 API Key');
-  const base = trimSlash(config.baseUrl) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+  const base = openAiBase(config);
   if (!base) throw new Error('尚未填写接口地址');
   return runAi(async prompt => {
     const data = await http(`${base}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      headers: openAiHeaders(config),
       body: JSON.stringify({
         model: config.model || 'gpt-4o-mini',
         temperature: Number(config.temperature ?? 0.2),
@@ -627,7 +708,7 @@ const custom = {
 const indextranslate = {
   id: 'indextranslate',
   translate({ texts, source, target, config }) {
-    const merged = { ...config, allowAnonymous: true };
+    const merged = { ...config, allowAnonymous: true, anonymousToken: 'index' };
     if (!trimSlash(merged.baseUrl)) merged.baseUrl = 'https://index-translate.bilibili.com/v1';
     if (!merged.model) merged.model = 'Index-Translate-35B-A3B';
     return openAiChat({ texts, source, target, config: merged });
@@ -726,11 +807,11 @@ function visionUserPrompt(target) {
 async function visionOpenAi({ image, prompt, config }) {
   const apiKey = String(config.apiKey || '').trim();
   if (!apiKey && !config.allowAnonymous) throw new Error('尚未填写 API Key');
-  const base = trimSlash(config.baseUrl) || (config.allowAnonymous ? '' : 'https://api.openai.com/v1');
+  const base = openAiBase(config);
   if (!base) throw new Error('尚未填写接口地址');
   const data = await http(`${base}/chat/completions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    headers: openAiHeaders(config),
     body: JSON.stringify({
       model: config.model || 'gpt-4o-mini',
       temperature: Number(config.temperature ?? 0.2),
@@ -848,7 +929,7 @@ export async function visionOcrTranslate({ engine, image, source = 'auto', targe
   if (engine === 'indextranslate') {
     // Same keyless OpenAI-compatible endpoint as text translation, but the
     // vision caller needs its own defaults (its fallback model is gpt-4o-mini).
-    merged = { ...config, allowAnonymous: true };
+    merged = { ...config, allowAnonymous: true, anonymousToken: 'index' };
     if (!trimSlash(merged.baseUrl)) merged.baseUrl = 'https://index-translate.bilibili.com/v1';
     if (!merged.model) merged.model = 'Index-Translate-35B-A3B';
   }
@@ -894,7 +975,7 @@ export async function detectModels({ engine, config = {} }) {
       'anthropic-dangerous-direct-browser-access': 'true'
     };
   } else {
-    const base = trimSlash(config.baseUrl) || MODEL_BASE[engine];
+    const base = openAiBase({ ...config, allowAnonymous: true }) || MODEL_BASE[engine];
     if (!base) throw new Error('请先填写接口地址');
     url = `${base}/models`;
     // The free public Index-Translate API is keyless but still expects *some*

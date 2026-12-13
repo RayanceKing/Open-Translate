@@ -505,7 +505,9 @@ async function testEngine(engine, button) {
   button.disabled = true;
   try {
     await flushSave();
-    const response = await sendMessage({ type: 'test-engine', engine });
+    // Use the live form values: a just-typed key may not have reached the
+    // Keychain/storage yet. Testing only the saved copy causes a bogus 401.
+    const response = await sendMessage({ type: 'test-engine', engine, config: draftEngineConfig(engine) });
     if (response?.error) throw new Error(response.error);
     status.className = 'service-status is-ok';
     status.textContent = `成功：${response.text}`;
